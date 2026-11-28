@@ -1,0 +1,36 @@
+Selrora Milieu is an automated, long-only execution and risk-management layer for the Fermion–Boson quantitative framework.
+
+It consumes forecasts produced by algorithmic_bot_lower_model_test.py and converts them into threshold-gated daily trading decisions. It then routes limit orders through Alpaca Markets while applying conservative risk controls.
+
+Once per trading day, the engine evaluates completed daily bars for every Boson in an active Fermion–Boson structure. It reconstructs the relational feature vector X, including industry connectedness, return correlation, Granger predictive significance, and revenue-growth similarity. It also reconstructs the market-state vector Z, including realized volatility, relative volume, and momentum.
+
+The model produces a trading score:
+
+score = X * beta + g(Z)
+
+A new position is allowed only when:
+- Every indicator clears its configured threshold
+- The score exceeds the entry threshold
+- The current market-state vector remains within the range observed during model training
+
+Existing positions use a less restrictive exit threshold. This creates an asymmetric retention rule intended to reduce excessive turnover caused by small changes in signal strength.
+
+Eligible positions are entered using limit orders rather than market orders. Entries are permitted only when the price is not excessively extended above its short-term average and the bid–ask spread is sufficiently tight. Position size is adjusted according to volatility and capped to limit concentration risk.
+
+The system includes a multi-trigger crash-response mechanism. A Boson may be reduced after an acute daily decline, a volatility-normalized drawdown, a volatility spike accompanied by falling prices, or repeated failure of its signal indicators. If the Fermion deteriorates sharply, all related Bosons may also be reduced.
+
+Instead of using a simple market sell, the de-risking engine uses an Avellaneda–Stoikov-inspired quoting approach. The sell price is placed below the mid-price in proportion to current inventory, volatility, and remaining time:
+
+reservation_price = mid_price * (1 - inventory * gamma * variance * remaining_time)
+
+At the configured deadline, any remaining exposure is cleared using a marketable limit order.
+
+The bot defaults to dry-run mode. In this mode, it reads market data, evaluates signals, and logs the orders it would place, but sends nothing to the broker. Paper trading sends orders to Alpaca’s simulated account. Live trading requires an additional explicit confirmation flag, CONFIRM_LIVE_TRADING=YES.
+
+Additional safeguards include:
+- Long-only positioning
+- Whole-share order sizing
+- No leverage target
+- Daily-loss halt for new entries
+- API credentials stored only in environment variables
+- A complete CSV audit trail for every order decision

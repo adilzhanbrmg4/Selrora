@@ -1,4 +1,4 @@
-Selrora is a research-oriented, data-driven equity-intelligence engine that models the propagation of fundamental information from an industry “backbone” security to related “driver” securities. It operationalizes a Fermion–Boson relational ontology: a single Fermion—for example, a high-salience industry bellwether such as Tesla—is coupled to one or more Bosons, such as semiconductor constituents whose valuations and operating trajectories may be causally or statistically contingent upon the Fermion’s earnings dynamics.
+ALOTEM-2 is a research-oriented, data-driven equity-intelligence engine that models the propagation of fundamental information from an industry “backbone” security to related “driver” securities. It operationalizes a Fermion–Boson relational ontology: a single Fermion—for example, a high-salience industry bellwether such as Tesla—is coupled to one or more Bosons, such as semiconductor constituents whose valuations and operating trajectories may be causally or statistically contingent upon the Fermion’s earnings dynamics.
 
 At its inferential core, the repository implements a Robinson (1988) partially linear regression.
 

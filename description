@@ -1,0 +1,48 @@
+Selrora is a research-oriented, data-driven equity-intelligence engine that models the propagation of fundamental information from an industry “backbone” security to related “driver” securities. It operationalizes a Fermion–Boson relational ontology: a single Fermion—for example, a high-salience industry bellwether such as Tesla—is coupled to one or more Bosons, such as semiconductor constituents whose valuations and operating trajectories may be causally or statistically contingent upon the Fermion’s earnings dynamics.
+
+At its inferential core, the repository implements a Robinson (1988) partially linear regression.
+
+
+Analytical Architecture
+For each Fermion–Boson pair and each earnings-cycle interval, the engine constructs a longitudinal observation beginning at the public release date of a fundamental disclosure and terminating at the subsequent release. This event-aligned panel design is intended to mitigate temporal leakage by ensuring that the target variable is only incorporated once it has become publicly observable.
+
+The default relational feature vector 
+𝑋
+X includes:
+
+Industry connectedness: a directional generalized forecast-error variance decomposition derived from a bivariate vector autoregression, following the Pesaran–Shin / Diebold–Yilmaz connectedness framework.
+
+Return co-movement: Pearson or Spearman correlation over a configurable trailing return window.
+
+Granger predictive significance: a transformed F
+F-test statistic quantifying the incremental predictive contribution of one return series to the other.
+
+Revenue-growth proximity: a bounded similarity measure comparing year-over-year revenue growth between the Fermion and Boson.
+
+The conditioning vector Z
+Z incorporates realized volatility, momentum, relative volume, and an illiquidity proxy, while remaining extensible through a user-supplied custom_z.csv channel for alternative market-microstructure signals such as order-flow imbalance.
+
+Econometric Rigor
+The partially linear estimator uses a Gaussian Nadaraya–Watson first stage to residualize both the regressors and the outcome against the nonlinear nuisance component. Bandwidths are selected through leave-out cross-validation over a configurable scale grid, while the nonparametric component is periodically re-tuned as the observation set expands.
+
+Statistical inference is deliberately conservative: standard errors are cluster-robust by earnings period, reflecting the fact that observations belonging to the same disclosure cycle may share common shocks. The leave-out procedure excludes the entire period when constructing each observation’s first-stage prediction, reducing within-period dependence and improving out-of-sample plausibility.
+
+Portfolio-Level Intelligence
+The system supports the construction of multiple independent Fermion–Boson structures, each retaining its own calibrated partially linear model. A Portfolio object then aggregates structure-level forecasts through either user-specified weights or inverse-variance weighting, enabling a modular, multi-relational forecasting framework rather than a monolithic single-asset model.
+
+This design is particularly suited to mapping industrial propagation pathways: for instance, modeling how a semiconductor supplier’s realized volatility, liquidity regime, and co-movement with a downstream original-equipment manufacturer may condition the latter’s forthcoming earnings trajectory.
+
+Data and Deployment Workflow
+The implementation is intentionally data-agnostic: no market or fundamental data are embedded in the repository. Users supply adjusted price histories, trading volumes, earnings-release dates, and fundamental growth series through standardized CSV schemas; the pipeline then detects delimiters, validates numerical integrity, constructs features, and writes a reproducible observation table.
+
+Key operational safeguards include:
+
+Look-ahead prevention: fundamentals are timestamped by public release date rather than reporting period.
+
+Configurable forecast horizon: observations may be excluded when the subsequent disclosure is too distant.
+
+Outcome clipping: optional truncation of extreme growth outcomes to limit outlier leverage.
+
+Model persistence: fitted observation sets, feature schemas, labels, and grouping identifiers can be serialized to and restored from .npz archives.
+
+Interactive CLI: users can instantiate structures, ingest datasets, inspect model readiness, generate forecasts, and manage portfolios directly from the command line.

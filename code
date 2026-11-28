@@ -1,0 +1,1027 @@
+#!/usr/bin/env python3
+"""
+Copyright (c) 2026 Adilzhan Barmagambetov. All rights reserved.
+
+No part of this software may be reproduced, distributed, or modified
+without explicit written permission from the copyright holder.
+
+fermion_boson_plm.py  (v2: with CSV converter)
+
+"Fermion / Boson" stock structures with a Robinson (1988) partially linear model:
+
+        Y_i = X_i' beta + g(Z_i) + u_i ,      E[u_i | X_i, Z_i] = 0
+
+STRUCTURE   exactly ONE "Fermion" stock (industry backbone, e.g. Tesla) and one or more
+            "Boson" stocks (industry drivers, e.g. semiconductors).  Several structures
+            can be combined in a Portfolio for diversification.
+
+OBSERVATION one row = (one Boson, one period).  A period starts on a release date of the
+            Fermion's revenue figure and ends at the next earnings release.
+  X  (p = 4, no constant column: the intercept is absorbed in g)
+       industry_connectedness, correlation, granger, revenue_growth_similarity
+     built from the Fermion's and the Boson's return series over the last `window` days.
+  Z  (q <= 3) micro-forces of the Boson.  Built in: realized_vol, momentum (need prices),
+     rel_volume, illiquidity (need volume).  Anything else (e.g. order_flow_imbalance)
+     is read from custom_z.csv.
+  Y  the earnings growth announced at the next release after the period starts, of the
+     Fermion (CSV_OPTS["target"] = "fermion") or of the Boson itself ("boson").
+
+NO DATA IS BUILT IN.  The containers are empty until you ingest CSV files or type rows in.
+
+CSV WORKFLOW  (python fermion_boson_plm.py -> 'template' writes empty files with the right
+headers; fill them; 'ingest' converts them into model rows)
+  prices.csv        date, <FERMION>, <BOSON1>, ...          daily adjusted closes
+  volume.csv        date, <FERMION>, <BOSON1>, ...          daily volume (only if Z needs it)
+  fundamentalsold.csv  release_date, ticker, revenue_yoy_growth, earnings_growth
+                    release_date = the day the figure became PUBLIC (prevents look-ahead);
+                    growth in decimals (0.12 = 12 %)
+  custom_z.csv      date, ticker, <your Z names>            optional, for non-built-in Z
+  observations.csv  date, boson, <X names>, <Z names>, y    precomputed rows (alternative)
+  Dates are YYYY-MM-DD.  Delimiter "," or ";" (with decimal commas) is detected automatically.
+
+Standard errors are cluster-robust by period and the kernel first stage leaves out the
+whole period of the observation it predicts (observations of one period share shocks).
+
+Requires: numpy, scipy.  Optional: lag_selection_aic.py next to this file (AIC lags).
+Run:  python fermion_boson_plm.py
+"""
+from __future__ import annotations
+
+import csv
+import datetime
+import os
+import sys
+import warnings
+from bisect import bisect_right
+from collections import Counter
+
+import numpy as np
+from scipy import stats
+
+# --------------------------------------------------------------------------------------
+# 0. CONFIGURATION  (names and settings only -- no data here)
+# --------------------------------------------------------------------------------------
+X_NAMES = ["industry_connectedness", "correlation", "granger", "revenue_growth_similarity"]
+Z_NAMES = ["realized_vol", "rel_volume", "momentum"]      # <- your micro-forces (<= 3 advised)
+BUILTIN_Z = ("realized_vol", "momentum", "rel_volume", "illiquidity")
+
+FEATURE_OPTS = dict(
+    corr_method="pearson",          # "pearson" | "spearman"
+    direction="fermion_to_boson",   # "fermion_to_boson" | "boson_to_fermion"  (Granger + connectedness)
+    granger_lags=2,                 # used only when lags="fixed"
+    var_lags=2,                     # used only when lags="fixed"
+    horizon=10,                     # forecast horizon of the variance decomposition
+)
+
+CSV_OPTS = dict(
+    window=250,              # trading days of returns behind each X row
+    z_window=60,             # trading days behind realized_vol / momentum / illiquidity
+    recent_volume_days=20,   # "recent" part of rel_volume
+    target="fermion",        # whose earnings growth is Y: "fermion" | "boson"
+    lags="aic",              # "aic" (needs lag_selection_aic.py) | "fixed" (FEATURE_OPTS lags)
+    max_y_days=130,          # skip a period if the next earnings release is further away
+    y_clip=None,             # e.g. 2.0 clips Y to [-2, 2]; None = no clipping
+)
+
+
+# --------------------------------------------------------------------------------------
+# 1. FEATURE BUILDERS  (build one X row from raw series)
+# --------------------------------------------------------------------------------------
+def to_returns(prices) -> np.ndarray:
+    """Log returns from a price series."""
+    p = np.asarray(prices, float)
+    if np.any(p <= 0):
+        raise ValueError("prices must be positive")
+    return np.diff(np.log(p))
+
+
+def correlation_feature(r_f, r_b, method: str = "pearson") -> float:
+    if method == "pearson":
+        return float(stats.pearsonr(r_f, r_b)[0])
+    if method == "spearman":
+        return float(stats.spearmanr(r_f, r_b)[0])
+    raise ValueError("method must be 'pearson' or 'spearman'")
+
+
+def _rss(design, target) -> float:
+    coef = np.linalg.lstsq(design, target, rcond=None)[0]
+    res = target - design @ coef
+    return float(res @ res)
+
+
+def granger_feature(effect, cause, lags: int = 2) -> float:
+    """-log10(p) of the F-test that lags of `cause` help predict `effect` (capped at 12)."""
+    y, x = np.asarray(effect, float), np.asarray(cause, float)
+    T = len(y)
+    if T <= 4 * lags + 2:
+        raise ValueError("series too short for this many Granger lags")
+    target = y[lags:]
+    ylag = np.column_stack([y[lags - k:T - k] for k in range(1, lags + 1)])
+    xlag = np.column_stack([x[lags - k:T - k] for k in range(1, lags + 1)])
+    one = np.ones((T - lags, 1))
+    rss_r = _rss(np.hstack([one, ylag]), target)
+    rss_u = _rss(np.hstack([one, ylag, xlag]), target)
+    df2 = T - lags - (1 + 2 * lags)
+    F = ((rss_r - rss_u) / lags) / (rss_u / df2)
+    p = float(stats.f.sf(F, lags, df2))
+    return float(min(-np.log10(max(p, 1e-12)), 12.0))
+
+
+def _var_ols(Y: np.ndarray, p: int):
+    T, k = Y.shape
+    D = np.hstack([np.ones((T - p, 1))] + [Y[p - l:T - l] for l in range(1, p + 1)])
+    B = np.linalg.lstsq(D, Y[p:], rcond=None)[0]
+    res = Y[p:] - D @ B
+    Sigma = res.T @ res / (T - p - D.shape[1])
+    A = [B[1 + (l - 1) * k: 1 + l * k].T for l in range(1, p + 1)]
+    return A, Sigma
+
+
+def _gfevd(A, Sigma, H: int) -> np.ndarray:
+    """Row-normalised generalised FEVD (Pesaran-Shin / Diebold-Yilmaz). theta[i, j] = share
+    of variable i's H-step forecast-error variance due to shocks in variable j."""
+    k, p = Sigma.shape[0], len(A)
+    Phi = [np.eye(k)]
+    for h in range(1, H):
+        Phi.append(sum(A[l - 1] @ Phi[h - l] for l in range(1, min(h, p) + 1)))
+    num = sum((F @ Sigma) ** 2 for F in Phi) / np.diag(Sigma)[None, :]
+    den = sum(np.diag(F @ Sigma @ F.T) for F in Phi)
+    theta = num / den[:, None]
+    return theta / theta.sum(axis=1, keepdims=True)
+
+
+def connectedness_feature(r_f, r_b, direction="fermion_to_boson", lags=2, horizon=10) -> float:
+    """Pairwise directional connectedness from a bivariate VAR(lags); series order [F, B]."""
+    A, Sigma = _var_ols(np.column_stack([r_f, r_b]), lags)
+    theta = _gfevd(A, Sigma, horizon)
+    return float(theta[1, 0] if direction == "fermion_to_boson" else theta[0, 1])
+
+
+def build_pair_features(r_fermion, r_boson, growth_fermion, growth_boson,
+                        corr_method="pearson", direction="fermion_to_boson",
+                        granger_lags=2, var_lags=2, horizon=10) -> np.ndarray:
+    """One X row, in the order of X_NAMES.  Returns must be aligned and equally long;
+    revenue growth is YoY in decimals (0.12 = 12 %)."""
+    r_f, r_b = np.asarray(r_fermion, float), np.asarray(r_boson, float)
+    if r_f.ndim != 1 or r_f.shape != r_b.shape:
+        raise ValueError("return series must be 1-D and of equal length")
+    if not (np.isfinite(r_f).all() and np.isfinite(r_b).all()):
+        raise ValueError("return series contain NaN/inf")
+    if direction == "fermion_to_boson":
+        gr = granger_feature(effect=r_b, cause=r_f, lags=granger_lags)
+    elif direction == "boson_to_fermion":
+        gr = granger_feature(effect=r_f, cause=r_b, lags=granger_lags)
+    else:
+        raise ValueError("direction must be 'fermion_to_boson' or 'boson_to_fermion'")
+    return np.array([
+        connectedness_feature(r_f, r_b, direction, var_lags, horizon),
+        correlation_feature(r_f, r_b, corr_method),
+        gr,
+        1.0 / (1.0 + abs(float(growth_boson) - float(growth_fermion))),
+    ])
+
+
+def two_index_target(y1: float, y2: float, w1: float = 0.5, w2: float = 0.5) -> float:
+    """Optional: collapse two raw outcomes (e.g. earnings growth, forward return) into one
+    scalar Y.  Pre-scale y1, y2 yourself.  To keep them as 'two', fit two models instead."""
+    return w1 * y1 + w2 * y2
+
+
+# --------------------------------------------------------------------------------------
+# 2. PARTIALLY LINEAR MODEL  (Robinson 1988, Nadaraya-Watson first stage)
+# --------------------------------------------------------------------------------------
+class PartiallyLinearModel:
+    """
+    beta_hat = (sum Xt Xt')^-1 sum Xt Yt,  with  Xt = X - E[X|Z],  Yt = Y - E[Y|Z]
+    g_hat(z) = E[Y|z] - E[X|z]' beta_hat
+
+    Kernel: Gaussian, bandwidth h_k = c * sd(Z_k) * n^(-1/(4+q)); c chosen by leave-out CV.
+    "Leave-out" drops the observation's whole group (period) when one is given, otherwise
+    just the observation itself.  Standard errors: cluster-robust by group (t with G-1 df)
+    when groups are given, otherwise HC1 heteroskedasticity-robust.
+    Kernel sums are stored per observation, so a new observation costs O(n); the bandwidth
+    is re-tuned from scratch every `retune_every` observations.
+    """
+
+    def __init__(self, x_names, z_names, min_obs=None, retune_every=25,
+                 cv_grid=(0.25, 0.4, 0.6, 0.8, 1.0, 1.5, 2.0, 3.0), trim_quantile=0.02):
+        self.x_names, self.z_names = list(x_names), list(z_names)
+        self.p, self.q = len(self.x_names), len(self.z_names)
+        if self.p < 1 or self.q < 1:
+            raise ValueError("need at least one X and one Z variable")
+        if self.q > 3:
+            warnings.warn("q > 3: nonparametric part will be data-hungry (curse of dimensionality)")
+        self.min_obs = int(min_obs or max(30, 10 * (self.p + self.q)))
+        self.retune_every, self.cv_grid, self.trim_quantile = retune_every, tuple(cv_grid), trim_quantile
+        self._init_containers()
+
+    # ---------- containers (all empty: no data until the user supplies it) ----------
+    def _init_containers(self):
+        #IMPORTANT CLARIFICATION - here the variable X should contain variables that indicate
+        #connectedness between fermion and boson stock. Additionally, Z is the unknown function, whereas Y acts as signal function with values binary values as "0" and "1" to indicate
+        #whether the function is boson or not.
+        self.X = np.empty((0, self.p))
+        self.Z = np.empty((0, self.q))
+        self.y = np.empty(0)
+        self.labels: list[str] = []
+        self.groups: list[str] = []
+        self._gid = np.empty(0, dtype=int)       # integer group code per observation
+        self._code_map: dict[str, int] = {}
+        self._next_code = 0
+        self._S = np.empty((0, 2 + self.p))      # leave-group-out kernel sums [1, Y, X]
+        self._tuned, self._n_at_tune = False, 0
+        self._zscale = self._h = self.c = None
+        self.cv_edge = False
+        self._reset_estimates()
+
+    def clear(self):
+        """Empty every container again."""
+        self._init_containers()
+
+    @property
+    def n(self) -> int:
+        return len(self.y)
+
+    @property
+    def ready(self) -> bool:
+        return self.beta is not None
+
+    def _reset_estimates(self):
+        self.beta = self.se = self.tstat = self.pval = None
+        self.ghat = self.resid = self.keep = None
+        self.sigma2 = self.r2 = self._dens_floor = None
+        self.rank_deficient = self.clustered = False
+        self.n_clusters = 0
+
+    @staticmethod
+    def _vec(v, size, name):
+        v = np.asarray(v, float).ravel()
+        if v.size != size or not np.isfinite(v).all():
+            raise ValueError(f"{name} must be {size} finite numbers")
+        return v
+
+    def _assign_code(self, group) -> int:
+        """Same group string -> same code; blank group -> a fresh code (leave-one-out)."""
+        g = "" if group is None else str(group).strip()
+        if not g:
+            code = self._next_code
+        elif g in self._code_map:
+            return self._code_map[g]
+        else:
+            code = self._code_map[g] = self._next_code
+        self._next_code += 1
+        return code
+
+    def _smooth_sums(self, Zq, h, exclude_groups=False, chunk=1024):
+        """Row i -> sum_j K((Zq_i - Z_j)/h) * [1, y_j, X_j]; with exclude_groups, Zq must be
+        self.Z and every j in the same group as i (including i itself) is dropped."""
+        V = np.column_stack([np.ones(self.n), self.y, self.X])
+        Zr, Zs = self.Z / h, np.atleast_2d(Zq) / h
+        r2 = (Zr ** 2).sum(1)
+        out = np.empty((len(Zs), V.shape[1]))
+        for s in range(0, len(Zs), chunk):
+            a = Zs[s:s + chunk]
+            K = np.exp(-0.5 * np.maximum((a ** 2).sum(1)[:, None] + r2[None, :] - 2 * a @ Zr.T, 0.0))
+            if exclude_groups:
+                K[self._gid[s:s + len(a)][:, None] == self._gid[None, :]] = 0.0
+            out[s:s + chunk] = K @ V
+        return out
+
+    # ---------- heavy step: bandwidth CV + full rebuild ----------
+    def _tune_and_rebuild(self):
+        n = self.n
+        zs = self.Z.std(axis=0)
+        zs[zs < 1e-12] = 1.0
+        V = np.column_stack([self.y, self.X])
+        var = V.var(axis=0)
+        var[var < 1e-12] = 1.0
+        rate = n ** (-1.0 / (4 + self.q))
+        best_score, best_c = np.inf, self.cv_grid[0]
+        for c in self.cv_grid:
+            S = self._smooth_sums(self.Z, c * zs * rate, exclude_groups=True)
+            ok = S[:, 0] > 1e-10
+            m = np.where(ok[:, None], S[:, 1:] / np.where(ok, S[:, 0], 1.0)[:, None], V.mean(0))
+            score = (((V - m) ** 2) / var).sum(1).mean()
+            if score < best_score:
+                best_score, best_c = score, c
+        self.c, self._zscale = best_c, zs
+        self.cv_edge = best_c in (self.cv_grid[0], self.cv_grid[-1])
+        self._h = best_c * zs * rate
+        self._S = self._smooth_sums(self.Z, self._h, exclude_groups=True)
+        self._tuned, self._n_at_tune = True, n
+        self._solve()
+
+    # ---------- light step: beta, SEs, g(.) from the stored kernel sums ----------
+    def _solve(self):
+        n, p, S = self.n, self.p, self._S
+        S0 = S[:, 0]
+        ok = S0 > 1e-10
+        if ok.sum() <= p + 2:
+            return self._reset_estimates()
+        dens = S0 / max(n - 1, 1)
+        floor = np.quantile(dens[ok], self.trim_quantile) if self.trim_quantile > 0 else 0.0
+        ok &= dens >= floor
+        safe = np.where(S0 > 1e-10, S0, 1.0)
+        mY, mX = S[:, 1] / safe, S[:, 2:] / safe[:, None]
+        yt, Xt = self.y - mY, self.X - mX
+        Xk, yk = Xt[ok], yt[ok]
+        m = len(yk)
+        if m <= p + 1:
+            return self._reset_estimates()
+        beta, _, rank, _ = np.linalg.lstsq(Xk, yk, rcond=None)
+        u = yk - Xk @ beta
+        Ainv = np.linalg.pinv(Xk.T @ Xk)
+        _, inv = np.unique(self._gid[ok], return_inverse=True)
+        G = int(inv.max()) + 1
+        clustered = 1 < G < m
+        if clustered:                       # cluster-robust sandwich, groups = periods
+            cs = np.zeros((G, p))
+            np.add.at(cs, inv, Xk * u[:, None])
+            meat = cs.T @ cs
+            adj = (G / (G - 1)) * ((m - 1) / max(m - p, 1))
+        else:                               # HC1
+            meat = (Xk * (u ** 2)[:, None]).T @ Xk
+            adj = m / max(m - p, 1)
+        V = Ainv @ meat @ Ainv * adj
+        se = np.sqrt(np.clip(np.diag(V), 0.0, None))
+        t = np.divide(beta, se, out=np.full(p, np.nan), where=se > 0)
+        sst = ((self.y[ok] - self.y[ok].mean()) ** 2).sum()
+        self.beta, self.se, self.tstat = beta, se, t
+        self.pval = 2 * (stats.t.sf(np.abs(t), G - 1) if clustered else stats.norm.sf(np.abs(t)))
+        self.ghat = np.where(ok, mY - mX @ beta, np.nan)
+        self.resid = np.where(ok, yt - Xt @ beta, np.nan)
+        self.keep, self.rank_deficient = ok, rank < p
+        self.clustered, self.n_clusters = clustered, G
+        self.sigma2 = float(u @ u / max(m - p, 1))
+        self.r2 = float(1 - (u @ u) / sst) if sst > 0 else float("nan")
+        self._dens_floor = float(np.quantile(dens[ok], 0.05))
+
+    # ---------- public API ----------
+    def add_observation(self, x, z, y, label=None, group=None):
+        """Feed one new observation (the real-time step). `group` = period label."""
+        x, z, y = self._vec(x, self.p, "x"), self._vec(z, self.q, "z"), float(y)
+        if not np.isfinite(y):
+            raise ValueError("y must be finite")
+        code = self._assign_code(group)
+        if self._tuned:      # incremental O(n) kernel-sum update with the frozen bandwidth
+            k = np.exp(-0.5 * (((self.Z - z) / self._h) ** 2).sum(axis=1))
+            k = np.where(self._gid == code, 0.0, k)          # leave the new row's group out
+            V_old = np.column_stack([np.ones(self.n), self.y, self.X])
+            s_new = k @ V_old
+            v_new = np.concatenate(([1.0, y], x))
+            self._S = np.vstack([self._S + np.outer(k, v_new), s_new])
+        self.X, self.Z = np.vstack([self.X, x]), np.vstack([self.Z, z])
+        self.y = np.append(self.y, y)
+        self._gid = np.append(self._gid, code)
+        self.labels.append("" if label is None else str(label))
+        self.groups.append("" if group is None else str(group).strip())
+        if not self._tuned:
+            if self.n >= self.min_obs:
+                self._tune_and_rebuild()
+        elif self.n - self._n_at_tune >= self.retune_every:
+            self._tune_and_rebuild()
+        else:
+            self._solve()
+
+    def add_batch(self, X, Z, y, labels=None, groups=None):
+        """Append many rows at once (CSV import); tunes the bandwidth only once at the end."""
+        X = np.asarray(X, float).reshape(-1, self.p)
+        Z = np.asarray(Z, float).reshape(-1, self.q)
+        y = np.asarray(y, float).ravel()
+        nb = len(y)
+        if not (len(X) == len(Z) == nb) or not (np.isfinite(X).all() and np.isfinite(Z).all() and np.isfinite(y).all()):
+            raise ValueError("batch arrays must have equal length and contain only finite numbers")
+        labels = ["" if l is None else str(l) for l in (labels if labels is not None else [""] * nb)]
+        groups = ["" if g is None else str(g).strip() for g in (groups if groups is not None else [""] * nb)]
+        if len(labels) != nb or len(groups) != nb:
+            raise ValueError("labels/groups must match the number of rows")
+        codes = [self._assign_code(g) for g in groups]
+        self.X, self.Z, self.y = np.vstack([self.X, X]), np.vstack([self.Z, Z]), np.append(self.y, y)
+        self._gid = np.append(self._gid, codes).astype(int)
+        self.labels += labels
+        self.groups += groups
+        self._tuned, self._S = False, np.empty((0, 2 + self.p))
+        self._reset_estimates()
+        if self.n >= self.min_obs:
+            self._tune_and_rebuild()
+
+    def predict(self, x, z) -> dict:
+        """Forecast Y for new (x, z): x'beta + g_hat(z)."""
+        if not self.ready:
+            raise RuntimeError(f"not ready: {self.n}/{self.min_obs} observations collected")
+        x, z = self._vec(x, self.p, "x"), self._vec(z, self.q, "z")
+        s = self._smooth_sums(z[None, :], self._h)[0]
+        if s[0] < 1e-10:
+            nan = float("nan")
+            return dict(yhat=nan, linear=nan, g=nan, support=0.0, thin_support=True, band95=(nan, nan))
+        g = s[1] / s[0] - (s[2:] / s[0]) @ self.beta
+        lin = float(x @ self.beta)
+        yhat, support = lin + float(g), float(s[0] / self.n)
+        half = 1.96 * np.sqrt(self.sigma2)
+        return dict(yhat=yhat, linear=lin, g=float(g), support=support,
+                    thin_support=support < self._dens_floor, band95=(yhat - half, yhat + half))
+
+    def boson_scores(self) -> dict:
+        """Mean nonparametric contribution g(Z) per stock label, highest first."""
+        if not self.ready:
+            raise RuntimeError("model not ready")
+        agg: dict[str, list] = {}
+        for lab, g in zip(self.labels, self.ghat):
+            if lab and np.isfinite(g):
+                agg.setdefault(lab, []).append(g)
+        return dict(sorted(((k, (float(np.mean(v)), len(v))) for k, v in agg.items()),
+                           key=lambda kv: -kv[1][0]))
+
+    def summary(self) -> str:
+        head = f"n = {self.n}   (needs {self.min_obs} before the first fit)"
+        if not self.ready:
+            return head + "\nno estimates yet"
+        se_type = (f"cluster-robust by period (G = {self.n_clusters}, t({self.n_clusters - 1}) p-values)"
+                   if self.clustered else "HC1 heteroskedasticity-robust (no period labels, or one row per period)")
+        lines = [head + f"   used after trimming = {int(self.keep.sum())}",
+                 f"std. errors: {se_type}",
+                 f"bandwidth multiplier c = {self.c:.2f}" + ("   (at edge of CV grid!)" if self.cv_edge else ""),
+                 f"R2 = {self.r2:.3f}   residual sd = {np.sqrt(self.sigma2):.4g}",
+                 f"{'X variable':<28}{'beta':>10}{'se':>11}{'t':>8}{'p':>8}"]
+        for i, nm in enumerate(self.x_names):
+            lines.append(f"{nm:<28}{self.beta[i]:>10.4f}{self.se[i]:>11.4f}{self.tstat[i]:>8.2f}{self.pval[i]:>8.3f}")
+        if self.clustered and self.n_clusters < 15:
+            lines.append(f"WARNING: only {self.n_clusters} periods; cluster-robust s.e. are unreliable")
+        if self.rank_deficient:
+            lines.append("WARNING: X is (near-)collinear after removing E[X|Z]; betas are unreliable")
+        return "\n".join(lines)
+
+    def save(self, path: str):
+        path = path if path.endswith(".npz") else path + ".npz"
+        np.savez(path, X=self.X, Z=self.Z, y=self.y, labels=np.array(self.labels, dtype=str),
+                 groups=np.array(self.groups, dtype=str),
+                 x_names=np.array(self.x_names, dtype=str), z_names=np.array(self.z_names, dtype=str))
+
+    def load(self, path: str):
+        path = path if path.endswith(".npz") else path + ".npz"
+        d = np.load(path, allow_pickle=False)
+        if list(d["x_names"]) != self.x_names or list(d["z_names"]) != self.z_names:
+            raise ValueError("saved variable names differ from this model's X_NAMES / Z_NAMES")
+        self._init_containers()
+        groups = [str(s) for s in d["groups"]] if "groups" in d.files else None
+        self.add_batch(d["X"], d["Z"], d["y"], [str(s) for s in d["labels"]], groups)
+
+
+# --------------------------------------------------------------------------------------
+# 3. STRUCTURES AND PORTFOLIO
+# --------------------------------------------------------------------------------------
+class Structure:
+    """One Fermion + several Bosons, with its own partially linear model."""
+
+    def __init__(self, name, fermion, bosons, x_names=None, z_names=None, **model_kw):
+        fermion = str(fermion).strip().upper()
+        bosons = [str(b).strip().upper() for b in bosons if str(b).strip()]
+        if not fermion:
+            raise ValueError("a structure needs exactly one Fermion stock")
+        if not bosons:
+            raise ValueError("a structure needs at least one Boson stock")
+        if len(set(bosons)) != len(bosons):
+            raise ValueError("duplicate Boson tickers")
+        if fermion in bosons:
+            raise ValueError("the Fermion cannot also be a Boson in the same structure")
+        self.name, self.fermion, self.bosons = name, fermion, bosons
+        self.model = PartiallyLinearModel(x_names or X_NAMES, z_names or Z_NAMES, **model_kw)
+
+    def add_observation(self, boson, x, z, y, group=None):
+        boson = str(boson).strip().upper()
+        if boson not in self.bosons:
+            raise ValueError(f"{boson} is not a Boson of '{self.name}' ({', '.join(self.bosons)})")
+        self.model.add_observation(x, z, y, label=boson, group=group)
+
+    def load_rows(self, rows, replace=True):
+        """Feed converted CSV rows (dicts with date, boson, x, z, y) into the model."""
+        if not rows:
+            raise ValueError("no rows to load")
+        bad = sorted({r["boson"] for r in rows} - set(self.bosons))
+        if bad:
+            raise ValueError(f"tickers {bad} are not Bosons of '{self.name}' ({', '.join(self.bosons)})")
+        if replace:
+            self.model.clear()
+        self.model.add_batch([r["x"] for r in rows], [r["z"] for r in rows], [r["y"] for r in rows],
+                             labels=[r["boson"] for r in rows], groups=[r.get("date", "") for r in rows])
+
+    def ingest(self, folder, replace=True, **opts):
+        """Convert the CSV files in `folder` and load them (see ingest_folder)."""
+        return ingest_folder(self, folder, replace=replace, **opts)
+
+
+class Portfolio:
+    """Several structures; forecasts are combined with inverse-variance or user weights.
+    Inverse-variance weighting ignores correlation between structures' errors."""
+
+    def __init__(self):
+        self.structures: dict[str, Structure] = {}
+
+    def add_structure(self, name, fermion, bosons, **kw) -> Structure:
+        if name in self.structures:
+            raise ValueError(f"structure '{name}' already exists")
+        used = {s.fermion for s in self.structures.values()} | {b for s in self.structures.values() for b in s.bosons}
+        st = Structure(name, fermion, bosons, **kw)
+        if (clash := used & ({st.fermion} | set(st.bosons))):
+            warnings.warn(f"tickers already used in another structure: {sorted(clash)} (less diversification)")
+        self.structures[name] = st
+        return st
+
+    def forecast(self, inputs: dict, weights: dict | None = None) -> dict:
+        """inputs = {structure_name: (x, z)}; weights = {structure_name: w} (optional)."""
+        per = {k: self.structures[k].model.predict(*xz) for k, xz in inputs.items()
+               if self.structures[k].model.ready}
+        ok = {k: v for k, v in per.items() if np.isfinite(v["yhat"])}
+        if not ok:
+            waiting = [k for k in inputs if not self.structures[k].model.ready]
+            raise RuntimeError("no structure has a usable forecast yet"
+                               + (f" (still collecting data: {waiting})" if waiting else ""))
+        w = ({k: float(weights[k]) for k in ok} if weights else
+             {k: 1.0 / max(self.structures[k].model.sigma2, 1e-12) for k in ok})
+        tot = sum(w.values())
+        w = {k: v / tot for k, v in w.items()}
+        return dict(per_structure=per, weights=w, combined=sum(w[k] * ok[k]["yhat"] for k in ok))
+
+
+# --------------------------------------------------------------------------------------
+# 4. CSV CONVERTER  (CSV files -> X, Z, Y rows -> model containers)
+# --------------------------------------------------------------------------------------
+def _read_table(path):
+    """Header + data rows as strings; delimiter ',' ';' or tab detected from the header."""
+    with open(path, newline="", encoding="utf-8-sig") as fh:
+        text = fh.read()
+    lines = text.splitlines()
+    if not lines or not lines[0].strip():
+        raise ValueError(f"{path}: file is empty")
+    delim = max(",;\t", key=lines[0].count)
+    rows = [r for r in csv.reader(lines, delimiter=delim) if any(c.strip() for c in r)]
+    return [h.strip() for h in rows[0]], rows[1:], delim
+
+
+def _num(tok: str, delim: str, where: str) -> float:
+    t = tok.strip()
+    if t == "" or t.lower() in ("nan", "na", "n/a", "null", "none", "-"):
+        return float("nan")
+    if delim == ";":
+        t = t.replace(",", ".")          # decimal comma
+    try:
+        return float(t)
+    except ValueError:
+        raise ValueError(f"{where}: cannot read '{tok}' as a number") from None
+
+
+def _day(tok: str, where: str) -> datetime.date:
+    try:
+        return datetime.date.fromisoformat(tok.strip()[:10])
+    except ValueError:
+        raise ValueError(f"{where}: '{tok}' is not a YYYY-MM-DD date") from None
+
+
+def _check_row(row, header, path, i):
+    if len(row) != len(header):
+        raise ValueError(f"{path} row {i}: expected {len(header)} columns, got {len(row)}")
+
+
+def load_price_table(path):
+    """date + one column per ticker (prices or volume) -> (dates, tickers, array T x N)."""
+    header, rows, d = _read_table(path)
+    if len(header) < 2 or header[0].lower() != "date":
+        raise ValueError(f"{path}: first column must be 'date', followed by one column per ticker")
+    tickers = [h.upper() for h in header[1:]]
+    if len(set(tickers)) != len(tickers):
+        raise ValueError(f"{path}: duplicate ticker columns")
+    recs = []
+    for i, r in enumerate(rows, start=2):
+        _check_row(r, header, path, i)
+        recs.append((_day(r[0], f"{path} row {i}"), [_num(c, d, f"{path} row {i}") for c in r[1:]]))
+    if not recs:
+        raise ValueError(f"{path}: no data rows")
+    recs.sort(key=lambda t: t[0])
+    dates = [t[0] for t in recs]
+    if any(a == b for a, b in zip(dates, dates[1:])):
+        raise ValueError(f"{path}: duplicate dates")
+    return dates, tickers, np.array([t[1] for t in recs], float)
+
+
+def load_fundamentals(path):
+    """release_date, ticker, revenue_yoy_growth, earnings_growth ->
+       {ticker: {"rev": (dates, values), "earn": (dates, values)}}  (finite values only)."""
+    header, rows, d = _read_table(path)
+    h = [c.lower() for c in header]
+    need = ["release_date", "ticker", "revenue_yoy_growth", "earnings_growth"]
+    if (miss := [c for c in need if c not in h]):
+        raise ValueError(f"{path}: missing columns {miss}")
+    ix = {c: h.index(c) for c in need}
+    tmp: dict[str, dict[str, list]] = {}
+    for i, r in enumerate(rows, start=2):
+        _check_row(r, header, path, i)
+        day, tk = _day(r[ix["release_date"]], f"{path} row {i}"), r[ix["ticker"]].strip().upper()
+        for key, col in (("rev", "revenue_yoy_growth"), ("earn", "earnings_growth")):
+            v = _num(r[ix[col]], d, f"{path} row {i}")
+            if np.isfinite(v):
+                tmp.setdefault(tk, {"rev": [], "earn": []})[key].append((day, v))
+    out = {}
+    for tk, parts in tmp.items():
+        out[tk] = {}
+        for key, lst in parts.items():
+            lst.sort(key=lambda t: t[0])
+            if any(a[0] == b[0] for a, b in zip(lst, lst[1:])):
+                raise ValueError(f"{path}: {tk} has two {key} figures with the same release_date")
+            out[tk][key] = ([t[0] for t in lst], [t[1] for t in lst])
+    return out
+
+
+def load_custom_z(path, names):
+    """date, ticker, <names...> -> {(ticker, name): (dates, values)}  (finite values only)."""
+    header, rows, d = _read_table(path)
+    h = [c.lower() for c in header]
+    if (miss := [c for c in ["date", "ticker", *names] if c not in h]):
+        raise ValueError(f"{path}: missing columns {miss}")
+    tmp: dict[tuple, list] = {}
+    for i, r in enumerate(rows, start=2):
+        _check_row(r, header, path, i)
+        day, tk = _day(r[h.index("date")], f"{path} row {i}"), r[h.index("ticker")].strip().upper()
+        for nm in names:
+            v = _num(r[h.index(nm)], d, f"{path} row {i}")
+            if np.isfinite(v):
+                tmp.setdefault((tk, nm), []).append((day, v))
+    out = {}
+    for key, lst in tmp.items():
+        lst.sort(key=lambda t: t[0])
+        out[key] = ([t[0] for t in lst], [t[1] for t in lst])
+    return out
+
+
+def _asof(series, day):
+    """Latest (date, value) with date <= day, or None."""
+    dates, vals = series
+    i = bisect_right(dates, day) - 1
+    return None if i < 0 else (dates[i], vals[i])
+
+
+def _next_after(series, day):
+    """First (date, value) with date > day, or None."""
+    dates, vals = series
+    i = bisect_right(dates, day)
+    return None if i >= len(dates) else (dates[i], vals[i])
+
+
+def _builtin_z(name, r, p, v, zw, recent):
+    """r: log returns (window), p: prices (window+1), v: volume (window+1) or None."""
+    with np.errstate(all="ignore"):
+        if name == "realized_vol":                    # annualised st. dev. of daily log returns
+            return float(np.std(r[-zw:], ddof=1) * np.sqrt(252))
+        if name == "momentum":                        # cumulative log return over z_window
+            return float(r[-zw:].sum())
+        if name == "rel_volume":                      # log(recent mean volume / window mean volume)
+            return float(np.log(v[-recent:].mean() / v[1:].mean()))
+        if name == "illiquidity":                     # log Amihud: mean |r| / dollar volume (x 1e6)
+            return float(np.log(1e6 * np.mean(np.abs(r[-zw:]) / (p[-zw:] * v[-zw:]))))
+    raise ValueError(f"unknown built-in micro-force '{name}'")
+
+
+def _feature_builder(lags):
+    """(builder, options, returns_lags). 'aic' needs lag_selection_aic.py next to this file."""
+    base = {k: FEATURE_OPTS[k] for k in ("corr_method", "direction", "horizon")}
+    if lags == "aic":
+        try:
+            import lag_selection_aic as lsa
+            return lsa.build_pair_features_aic, dict(base, granger_lags="auto", var_lags="auto"), True
+        except ImportError:
+            warnings.warn("lag_selection_aic.py not found next to this file; using fixed lags")
+    return (build_pair_features,
+            dict(base, granger_lags=FEATURE_OPTS["granger_lags"], var_lags=FEATURE_OPTS["var_lags"]), False)
+
+
+def build_observations(structure, prices_csv, fundamentals_csv, volume_csv=None, custom_z_csv=None, **opts):
+    """Raw CSVs -> (rows, report).  One row per (Boson, period); only information published
+    on or before the period's start date enters X and Z, and Y comes strictly after it."""
+    o = {**CSV_OPTS, **opts}
+    xn, zn = structure.model.x_names, structure.model.z_names
+    if xn != X_NAMES or len(X_NAMES) != 4:
+        raise ValueError("building from raw files needs the default 4 X variables; "
+                         "supply a precomputed observations.csv instead")
+    if o["target"] not in ("fermion", "boson") or o["lags"] not in ("aic", "fixed"):
+        raise ValueError("target must be 'fermion'/'boson' and lags 'aic'/'fixed'")
+    if o["z_window"] > o["window"] or o["recent_volume_days"] > o["window"]:
+        raise ValueError("z_window and recent_volume_days must not exceed window")
+    F, bosons = structure.fermion, structure.bosons
+    builder, bopts, returns_lags = _feature_builder(o["lags"])
+
+    dates, tickers, P = load_price_table(prices_csv)
+    need = [F, *bosons]
+    if (miss := [t for t in need if t not in tickers]):
+        raise ValueError(f"{prices_csv}: no price column for {miss}")
+    col = {t: tickers.index(t) for t in need}
+
+    V = None
+    if any(z in ("rel_volume", "illiquidity") for z in zn):
+        if volume_csv is None:
+            raise ValueError("Z uses volume (rel_volume / illiquidity) but there is no volume.csv")
+        vd, vt, VV = load_price_table(volume_csv)
+        pos = {d: i for i, d in enumerate(vd)}
+        V = np.full(P.shape, np.nan)
+        pairs = [(i, pos[d]) for i, d in enumerate(dates) if d in pos]
+        for t in need:
+            if t not in vt:
+                raise ValueError(f"{volume_csv}: no volume column for {t}")
+            if pairs:
+                pi, vi = zip(*pairs)
+                V[list(pi), col[t]] = VV[list(vi), vt.index(t)]
+
+    custom = [z for z in zn if z not in BUILTIN_Z]
+    cz = {}
+    if custom:
+        if custom_z_csv is None:
+            raise ValueError(f"Z variables {custom} are not built-in {BUILTIN_Z}; provide custom_z.csv")
+        cz = load_custom_z(custom_z_csv, custom)
+
+    fund = load_fundamentals(fundamentals_csv)
+    if F not in fund or "rev" not in fund[F]:
+        raise ValueError(f"{fundamentals_csv}: no revenue growth rows for the Fermion {F}")
+
+    rows, skip, notes, lag_use = [], Counter(), Counter(), Counter()
+    for d in fund[F]["rev"][0]:                       # period starts = Fermion release dates
+        gf = _asof(fund[F]["rev"], d)[1]
+        i_end = bisect_right(dates, d) - 1            # last trading day on/before d
+        for b in bosons:
+            tgt = F if o["target"] == "fermion" else b
+            nxt = _next_after(fund[tgt]["earn"], d) if tgt in fund and "earn" in fund[tgt] else None
+            if nxt is None:
+                skip["no later earnings release for the target"] += 1
+                continue
+            if (nxt[0] - d).days > o["max_y_days"]:
+                skip["next earnings release too far away"] += 1
+                continue
+            gb = _asof(fund[b]["rev"], d) if b in fund and "rev" in fund[b] else None
+            if gb is None:
+                skip["no revenue growth published yet for the Boson"] += 1
+                continue
+            if i_end < o["window"]:
+                skip["not enough price history before the period start"] += 1
+                continue
+            if (d - dates[i_end]).days > 5:
+                skip["prices end more than 5 days before the period start"] += 1
+                continue
+            sl = slice(i_end - o["window"], i_end + 1)
+            pf, pb = P[sl, col[F]], P[sl, col[b]]
+            if not (np.isfinite(pf).all() and np.isfinite(pb).all() and (pf > 0).all() and (pb > 0).all()):
+                skip["missing or non-positive prices in the window"] += 1
+                continue
+            r_f, r_b = np.diff(np.log(pf)), np.diff(np.log(pb))
+            try:
+                with warnings.catch_warnings(record=True) as wl:
+                    warnings.simplefilter("always")
+                    out = builder(r_f, r_b, gf, gb[1], **bopts, **({"return_lags": True} if returns_lags else {}))
+                for w in wl:
+                    notes[str(w.message)] += 1
+            except (ValueError, np.linalg.LinAlgError) as e:
+                skip[f"feature error: {str(e)[:60]}"] += 1
+                continue
+            x, ch = out if returns_lags else (out, None)
+            vb = V[sl, col[b]] if V is not None else None
+            z = []
+            for name in zn:
+                if name in BUILTIN_Z:
+                    z.append(_builtin_z(name, r_b, pb, vb, o["z_window"], o["recent_volume_days"]))
+                else:
+                    hit = _asof(cz[(b, name)], d) if (b, name) in cz else None
+                    z.append(hit[1] if hit else np.nan)
+            z = np.array(z, float)
+            if not np.isfinite(z).all():
+                skip["a micro-force could not be computed (NaN/inf/missing)"] += 1
+                continue
+            y = nxt[1] if o["y_clip"] is None else float(np.clip(nxt[1], -o["y_clip"], o["y_clip"]))
+            if ch:
+                lag_use[f"granger={ch['granger']}, var={ch['var']}"] += 1
+            rows.append(dict(date=d.isoformat(), boson=b, x=x, z=z, y=y, y_date=nxt[0].isoformat()))
+
+    report = dict(source="raw files", rows=len(rows), periods=len(fund[F]["rev"][0]), skipped=dict(skip),
+                  per_boson=dict(Counter(r["boson"] for r in rows)), notes=dict(notes), lags=dict(lag_use),
+                  first=rows[0]["date"] if rows else None, last=rows[-1]["date"] if rows else None)
+    return rows, report
+
+
+def write_observations_csv(rows, path, x_names, z_names):
+    """Rows -> observations CSV (audit trail: y_date shows when Y became known)."""
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["date", "boson", *x_names, *z_names, "y", "y_date"])
+        for r in rows:
+            w.writerow([r["date"], r["boson"], *[f"{v:.10g}" for v in r["x"]],
+                        *[f"{v:.10g}" for v in r["z"]], f"{r['y']:.10g}", r.get("y_date", "")])
+
+
+def read_observations_csv(path, x_names, z_names):
+    """observations.csv (date optional, y_date ignored) -> rows."""
+    header, rows, d = _read_table(path)
+    h = [c.lower() for c in header]
+    if (miss := [c for c in ["boson", *x_names, *z_names, "y"] if c not in h]):
+        raise ValueError(f"{path}: missing columns {miss}")
+    out = []
+    for i, r in enumerate(rows, start=2):
+        _check_row(r, header, path, i)
+        vals = lambda names: np.array([_num(r[h.index(n)], d, f"{path} row {i}") for n in names])  # noqa: E731
+        x, z, y = vals(x_names), vals(z_names), _num(r[h.index("y")], d, f"{path} row {i}")
+        if not (np.isfinite(x).all() and np.isfinite(z).all() and np.isfinite(y)):
+            raise ValueError(f"{path} row {i}: blank or non-numeric value in X, Z or y")
+        day = _day(r[h.index("date")], f"{path} row {i}").isoformat() if "date" in h else ""
+        out.append(dict(date=day, boson=r[h.index("boson")].strip().upper(), x=x, z=z, y=float(y)))
+    return out
+
+
+def ingest_folder(structure, folder, replace=True, **opts):
+    """Look for the CSV files in `folder`, convert them, load them into the structure's model.
+    Raw files (prices.csv + fundamentalsold.csv [+ volume.csv, custom_z.csv]) win over a
+    precomputed observations.csv.  replace=True empties the model first, so re-ingesting an
+    updated folder never duplicates rows.  Returns a report dict."""
+    f = lambda name: os.path.join(folder, name)            # noqa: E731
+    has = lambda name: os.path.isfile(f(name))             # noqa: E731
+    m = structure.model
+    if has("prices.csv") and has("fundamentalsold.csv"):
+        rows, rep = build_observations(structure, f("prices.csv"), f("fundamentalsold.csv"),
+                                       volume_csv=f("volume.csv") if has("volume.csv") else None,
+                                       custom_z_csv=f("custom_z.csv") if has("custom_z.csv") else None, **opts)
+        if rows:
+            rep["written"] = f("observations_built.csv")
+            write_observations_csv(rows, rep["written"], m.x_names, m.z_names)
+        if has("observations.csv"):
+            rep["notes"]["observations.csv ignored (raw files take priority)"] = 1
+    elif has("observations.csv"):
+        rows = read_observations_csv(f("observations.csv"), m.x_names, m.z_names)
+        days = sorted(r["date"] for r in rows if r["date"])
+        rep = dict(source="observations.csv", rows=len(rows), skipped={}, notes={}, lags={},
+                   per_boson=dict(Counter(r["boson"] for r in rows)),
+                   first=days[0] if days else None, last=days[-1] if days else None)
+    else:
+        raise FileNotFoundError(f"{folder}: need prices.csv + fundamentalsold.csv (raw) or observations.csv "
+                                "(precomputed). Run 'template' to create empty files with the right headers.")
+    if not rows:
+        why = "; ".join(f"{k}: {v}" for k, v in rep["skipped"].items()) or "file has no data rows"
+        raise ValueError(f"no usable rows. Reasons -> {why}")
+    structure.load_rows(rows, replace=replace)
+    rep["ready"], rep["needed"] = m.ready, m.min_obs
+    return rep
+
+
+def print_report(rep: dict):
+    print(f"source: {rep['source']}   rows loaded: {rep['rows']}   "
+          f"{'(from ' + str(rep['periods']) + ' periods)' if 'periods' in rep else ''}")
+    if rep.get("first"):
+        print(f"period starts: {rep['first']} .. {rep['last']}")
+    if rep.get("per_boson"):
+        print("rows per Boson:", ", ".join(f"{k}={v}" for k, v in rep["per_boson"].items()))
+    if rep.get("lags"):
+        print("selected lags:", "; ".join(f"[{k}] x{v}" for k, v in rep["lags"].items()))
+    for k, v in rep.get("skipped", {}).items():
+        print(f"  skipped {v:>4}  {k}")
+    for k, v in rep.get("notes", {}).items():
+        print(f"  note    {v:>4}x {k}")
+    if rep.get("written"):
+        print("converted rows saved to:", rep["written"])
+    print("model ready." if rep["ready"] else f"collecting: need {rep['needed']} rows before the first fit.")
+
+
+def write_templates(structure, folder):
+    """Create EMPTY CSV files (headers only) for this structure. Never overwrites."""
+    os.makedirs(folder, exist_ok=True)
+    m, tick = structure.model, [structure.fermion, *structure.bosons]
+    custom = [z for z in m.z_names if z not in BUILTIN_Z]
+    heads = {"prices.csv": ["date", *tick], "volume.csv": ["date", *tick],
+             "fundamentalsold.csv": ["release_date", "ticker", "revenue_yoy_growth", "earnings_growth"],
+             "observations.csv": ["date", "boson", *m.x_names, *m.z_names, "y"]}
+    if custom:
+        heads["custom_z.csv"] = ["date", "ticker", *custom]
+    made = []
+    for name, head in heads.items():
+        path = os.path.join(folder, name)
+        if os.path.exists(path):
+            continue
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            csv.writer(fh).writerow(head)
+        made.append(path)
+    return made
+
+
+# --------------------------------------------------------------------------------------
+# 5. INTERACTIVE SHELL  (type rows in by hand, or point it at a folder of CSV files)
+# --------------------------------------------------------------------------------------
+HELP = """commands:
+  new        create a structure (1 Fermion + several Bosons)
+  template   write EMPTY csv files (headers only) for a structure into a folder
+  ingest     convert the csv files in a folder and load them into a structure
+  add        add one observation by hand (X by hand, or 'auto' to build it from raw series)
+  predict    forecast Y for a new (X, Z)
+  summary    beta, s.e., R2, bandwidth
+  scores     mean g(Z) per Boson (nonparametric contribution)
+  portfolio  combine forecasts across structures
+  list | save | load | help | quit"""
+
+
+def _numbers(text: str) -> np.ndarray:
+    """Comma/space/newline separated numbers, or a path to a text/CSV file of numbers."""
+    if os.path.isfile(text):
+        with open(text) as fh:
+            text = fh.read()
+    return np.array([float(t) for t in text.replace(",", " ").split()])
+
+
+def _get_x(st: Structure, text: str) -> np.ndarray:
+    if text.lower() != "auto":
+        return _numbers(text)
+    if st.model.x_names != X_NAMES or len(X_NAMES) != 4:
+        raise ValueError("'auto' only works with the default 4 X variables")
+    print(f"  Fermion = {st.fermion}. Give return series (numbers or file path), same length/dates.")
+    r_f = _numbers(input(f"  {st.fermion} returns: ").strip())
+    r_b = _numbers(input("  Boson returns: ").strip())
+    g_f = float(input(f"  {st.fermion} YoY revenue growth (0.12 = 12%): "))
+    g_b = float(input("  Boson YoY revenue growth: "))
+    x = build_pair_features(r_f, r_b, g_f, g_b, **FEATURE_OPTS)
+    print("  X =", ", ".join(f"{n}={v:.4f}" for n, v in zip(X_NAMES, x)))
+    return x
+
+
+def run_cli():
+    pf = Portfolio()
+    print("Fermion/Boson partially linear model -- no data loaded.  Type 'help'.")
+    pick = lambda: pf.structures[input("structure: ").strip()]   # noqa: E731
+    while True:
+        try:
+            cmd = input("\n> ").strip().lower()
+            if cmd in ("quit", "exit", "q"):
+                break
+            elif cmd == "help":
+                print(HELP)
+            elif cmd == "list":
+                for s in pf.structures.values():
+                    print(f"{s.name}: Fermion {s.fermion} | Bosons {', '.join(s.bosons)} | n={s.model.n}/{s.model.min_obs}")
+            elif cmd == "new":
+                name = input("name: ").strip()
+                ferm = input("Fermion ticker (exactly one): ")
+                bos = input("Boson tickers (comma separated): ").split(",")
+                mo = input("min rows before the first fit (blank = default; low values = exploratory only): ").strip()
+                pf.add_structure(name, ferm, bos, **({"min_obs": int(mo)} if mo else {}))
+                print("created.")
+            elif cmd == "template":
+                st = pick()
+                made = write_templates(st, input("folder: ").strip())
+                print("created:\n  " + "\n  ".join(made) if made else "nothing to do (files already exist).")
+            elif cmd == "ingest":
+                st = pick()
+                folder = input("folder with the csv files: ").strip()
+                if st.model.n and input(f"'{st.name}' already holds {st.model.n} rows; replace them? (y/n): ").lower() != "y":
+                    print("cancelled.")
+                    continue
+                print_report(st.ingest(folder))
+                if st.model.ready:
+                    print(st.model.summary())
+            elif cmd == "add":
+                st = pick()
+                boson = input(f"Boson ({', '.join(st.bosons)}): ")
+                x = _get_x(st, input(f"X [{', '.join(st.model.x_names)}] or 'auto': ").strip())
+                z = _numbers(input(f"Z [{', '.join(st.model.z_names)}]: "))
+                y = float(input("Y: "))
+                period = input("period label (e.g. 2026-09-30; blank = none): ").strip() or None
+                st.add_observation(boson, x, z, y, group=period)
+                print(f"added.  {'estimates updated' if st.model.ready else f'collecting: {st.model.n}/{st.model.min_obs}'}")
+            elif cmd == "predict":
+                st = pick()
+                x = _get_x(st, input("X (numbers or 'auto'): ").strip())
+                z = _numbers(input(f"Z [{', '.join(st.model.z_names)}]: "))
+                r = st.model.predict(x, z)
+                print(f"Y_hat = {r['yhat']:.4f}   (linear {r['linear']:.4f} + g(z) {r['g']:.4f})")
+                print(f"rough 95% band: [{r['band95'][0]:.4f}, {r['band95'][1]:.4f}]")
+                if r["thin_support"]:
+                    print("WARNING: z lies in a sparse region of the data -- treat g(z) as extrapolation")
+            elif cmd == "summary":
+                print(pick().model.summary())
+            elif cmd == "scores":
+                for k, (g, c) in pick().model.boson_scores().items():
+                    print(f"{k:<8} mean g(Z) = {g:+.4f}   (n={c})")
+            elif cmd == "portfolio":
+                inputs = {}
+                for nm, st in pf.structures.items():
+                    if not st.model.ready:
+                        continue
+                    xs = input(f"[{nm}] X (blank = skip): ").strip()
+                    if xs:
+                        inputs[nm] = (_get_x(st, xs), _numbers(input(f"[{nm}] Z: ")))
+                out = pf.forecast(inputs)
+                for k, v in out["per_structure"].items():
+                    print(f"{k}: {v['yhat']:.4f}  weight {out['weights'].get(k, 0):.2f}")
+                print(f"combined forecast: {out['combined']:.4f}")
+            elif cmd in ("save", "load"):
+                st, path = pick(), input("file (.npz): ").strip()
+                st.model.save(path) if cmd == "save" else st.model.load(path)
+                print("done.")
+            else:
+                print("unknown command; type 'help'")
+        except (ValueError, RuntimeError, KeyError, OSError) as e:
+            print("error:", e)
+        except (EOFError, KeyboardInterrupt):
+            break
+
+
+if __name__ == "__main__":
+    sys.modules.setdefault("fermion_boson_plm", sys.modules[__name__])   # one shared copy for lag_selection_aic
+    run_cli()
